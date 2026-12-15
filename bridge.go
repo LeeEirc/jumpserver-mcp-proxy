@@ -10,33 +10,98 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"sync"
+	"time"
 )
+
+type clientInfo struct {
+	Name string `json:"name"`
+}
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
 	Params  struct {
-		Name string `json:"name"`
-		URI  string `json:"uri"`
-		Meta struct {
-			Version string `json:"io.modelcontextprotocol/protocolVersion"`
+		ProtocolVersion string     `json:"protocolVersion"`
+		ClientInfo      clientInfo `json:"clientInfo"`
+		Name            string     `json:"name"`
+		URI             string     `json:"uri"`
+		Meta            struct {
+			Version    string     `json:"io.modelcontextprotocol/protocolVersion"`
+			ClientInfo clientInfo `json:"io.modelcontextprotocol/clientInfo"`
 		} `json:"_meta"`
 	} `json:"params"`
 }
 
+func (p *proxy) serve(ctx context.Context, in io.Reader, out io.Writer, open func(string) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var login sync.WaitGroup
+	defer login.Wait()
+	defer cancel()
+	ready := make(chan error, 1)
+	login.Go(func() { ready <- p.login(ctx, open, false) })
+
+	return bridge(ctx, p.client(), p.resource, in, out, ready)
+}
+
 // Koko is stateless and returns one JSON response per call. Serialize requests
 // so that initialization and notifications cannot overtake each other.
-func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Reader, out io.Writer) error {
+func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Reader, out io.Writer, ready <-chan error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	if closer, ok := in.(io.Closer); ok {
-		stop := context.AfterFunc(ctx, func() { _ = closer.Close() })
-		defer stop()
+		context.AfterFunc(ctx, func() { _ = closer.Close() })
 	}
-	var version string
+	// Read independently so login completion can invalidate the catalog
+	// even while the client is idle. Only this loop writes to stdout.
+	lines := make(chan []byte)
 	scanner := bufio.NewScanner(in)
-	scanner.Buffer(nil, (512<<10)+2) // Koko's POST limit plus CRLF.
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	scanner.Buffer(nil, (512<<10)+2)
+	go func() {
+		defer close(lines)
+		for scanner.Scan() {
+			select {
+			case lines <- bytes.Clone(scanner.Bytes()):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	var version string
+	var listed bool
+	var waiting []byte
+	var deadline <-chan time.Time
+	catalogWait := 500 * time.Millisecond
+	for {
+		var line []byte
+		var incoming bool
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-ready:
+			if err != nil {
+				return err
+			}
+			ready = nil
+			if listed {
+				if _, err := fmt.Fprintln(out, `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`); err != nil {
+					return err
+				}
+			}
+			if waiting == nil {
+				continue
+			}
+			line, waiting, deadline = waiting, nil, nil
+		case <-deadline:
+			line, waiting, deadline = waiting, nil, nil
+		case data, ok := <-lines:
+			if !ok {
+				return scanner.Err()
+			}
+			line = bytes.TrimSpace(data)
+			incoming = true
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -44,7 +109,36 @@ func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Rea
 		if json.Unmarshal(line, &call) != nil || call.JSONRPC != "2.0" || call.Method == "" {
 			return errors.New("invalid MCP request on stdin")
 		}
-		body, err := call.post(ctx, client, endpoint, version, line)
+		// Codex can cache an empty initial catalog even after a change
+		// notification. Give discovery and listing separate, bounded waits.
+		// Keep reading stdin so disconnects cancel login and calls are rejected.
+		if ready != nil && incoming && waiting == nil && call.ID != nil && !listed {
+			var wait time.Duration
+			switch call.Method {
+			case "initialize", "server/discover":
+				wait, catalogWait = call.startupWait()
+			case "tools/list":
+				wait = catalogWait
+				if call.Params.Meta.ClientInfo.Name == "codex-mcp-client" {
+					_, wait = call.startupWait()
+				}
+			}
+			if wait > 0 {
+				waiting, deadline = line, time.After(wait)
+				continue
+			}
+		}
+		var body []byte
+		var err error
+		if ready != nil {
+			if call.ID == nil {
+				continue
+			}
+			listed = listed || call.Method == "tools/list"
+			body, err = call.pendingResponse()
+		} else {
+			body, err = call.post(ctx, client, endpoint, version, line)
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -73,14 +167,66 @@ func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Rea
 			return fmt.Errorf("write MCP response: %w", err)
 		}
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+}
+
+func (call *rpcRequest) startupWait() (handshake, catalog time.Duration) {
+	// Codex 0.174 falls back from discovery at 10s and allows 30s for
+	// tools/list. Leave room for the authenticated request to reach Koko.
+	if call.Params.Meta.ClientInfo.Name == "codex-mcp-client" {
+		return 7 * time.Second, 24 * time.Second
 	}
-	return scanner.Err()
+	if call.Params.ClientInfo.Name == "codex-mcp-client" {
+		return 6 * time.Second, 6 * time.Second
+	}
+	// Prefer the upstream handshake on a cached login. WorkBuddy reloads
+	// its catalog when it receives notifications/tools/list_changed.
+	return 500 * time.Millisecond, 0
+}
+
+// The local server advertises an empty catalog until consent. Never queue
+// tool calls to run after approval, or send an unauthenticated POST.
+func (call *rpcRequest) pendingResponse() ([]byte, error) {
+	result := map[string]any{}
+	info := map[string]string{"name": service, "version": version}
+	modern := call.Method == "server/discover" || call.Params.Meta.Version >= "2026-07-28"
+	if modern {
+		result["resultType"] = "complete"
+		result["_meta"] = map[string]any{"io.modelcontextprotocol/serverInfo": info}
+	}
+	switch call.Method {
+	case "initialize", "server/discover":
+		result["capabilities"] = map[string]any{
+			"tools":        map[string]bool{"listChanged": true},
+			"experimental": map[string]any{"codex/tool-catalog-cache": map[string]bool{"cacheable": false}},
+		}
+		result["instructions"] = "JumpServer tools require browser authorization. Use exact asset and account IDs. Never replay an operation with an unknown outcome."
+		if call.Method == "initialize" {
+			v := call.Params.ProtocolVersion
+			switch v {
+			case "2024-11-05", "2025-03-26", "2025-06-18":
+			default:
+				v = "2025-11-25"
+			}
+			result["protocolVersion"] = v
+			result["serverInfo"] = info
+		} else {
+			result["supportedVersions"] = []string{"2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+		}
+	case "tools/list":
+		result["tools"] = []any{}
+	case "ping":
+	default:
+		return nil, errors.New("waiting for JumpServer browser authorization")
+	}
+	if modern && call.Method != "ping" {
+		result["ttlMs"] = 0
+		result["cacheScope"] = "private"
+	}
+	return json.Marshal(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result})
 }
 
 func (call *rpcRequest) post(ctx context.Context, client *http.Client, endpoint, version string, line []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bytes.Clone(line)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(line))
 	if err != nil {
 		return nil, err
 	}

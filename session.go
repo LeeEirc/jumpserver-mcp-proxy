@@ -17,6 +17,9 @@ import (
 )
 
 const service = "jms-mcp-proxy"
+const loginTimeout = 5 * time.Minute
+
+var errAuthorizationRequired = errors.New("JumpServer authorization required. Reconnect to open the browser")
 
 type session struct {
 	ClientID string
@@ -38,7 +41,7 @@ func (p *proxy) withSession(ctx context.Context, fn func(*session) error) error 
 	}
 	lock := flock.New(filepath.Join(dir, p.key+".lock"))
 	defer lock.Close()
-	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+	wait, cancel := context.WithTimeout(ctx, loginTimeout)
 	defer cancel()
 	if ok, err := lock.TryLockContext(wait, 100*time.Millisecond); err != nil || !ok {
 		return fmt.Errorf("cannot lock JumpServer credentials (another login in progress?): %w", err)
@@ -66,8 +69,17 @@ func (p *proxy) save(s session) error {
 	return nil
 }
 
-func (p *proxy) login(ctx context.Context, open func(string) error) error {
+func (p *proxy) login(ctx context.Context, open func(string) error, force bool) error {
+	ctx, cancel := context.WithTimeout(ctx, loginTimeout)
+	defer cancel()
 	return p.withSession(ctx, func(s *session) error {
+		// Check after acquiring the lock: another client may just have finished
+		// the same browser flow. Never prompt on network or discovery errors.
+		if !force {
+			if err := p.restore(ctx, s); !errors.Is(err, errAuthorizationRequired) {
+				return err
+			}
+		}
 		m, err := p.discover(ctx)
 		if err != nil {
 			return err
@@ -121,23 +133,29 @@ func (p *proxy) logout(ctx context.Context, forget bool) error {
 	})
 }
 
+func (p *proxy) restore(ctx context.Context, s *session) error {
+	if s.Access != "" && time.Until(s.Expiry) > 10*time.Second {
+		return nil
+	}
+	if s.Refresh == "" {
+		return errAuthorizationRequired
+	}
+	m, err := p.discover(ctx)
+	if err != nil {
+		return err
+	}
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {s.Refresh}}
+	if err = p.exchange(ctx, m.Token, s, form); err != nil {
+		return fmt.Errorf("OAuth refresh failed: %w", err)
+	}
+	return nil
+}
+
 func (p *proxy) accessToken(ctx context.Context) (string, error) {
 	var access string
 	err := p.withSession(ctx, func(s *session) error {
-		if s.Access != "" && time.Until(s.Expiry) > 10*time.Second {
-			access = s.Access
-			return nil
-		}
-		if s.Refresh == "" {
-			return errors.New("run jms-mcp-proxy login with the same URL and TLS options first")
-		}
-		m, err := p.discover(ctx)
-		if err != nil {
+		if err := p.restore(ctx, s); err != nil {
 			return err
-		}
-		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {s.Refresh}}
-		if err = p.exchange(ctx, m.Token, s, form); err != nil {
-			return fmt.Errorf("OAuth refresh failed; run login again if authorization has expired: %w", err)
 		}
 		access = s.Access
 		return nil

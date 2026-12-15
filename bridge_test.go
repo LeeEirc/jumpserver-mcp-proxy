@@ -38,7 +38,7 @@ func TestBridge(t *testing.T) {
 	defer server.Close()
 	var out bytes.Buffer
 	in := strings.NewReader(init + "\n" + ready + "\n" + call + "\n")
-	if err := bridge(t.Context(), server.Client(), server.URL, in, &out); err != nil {
+	if err := bridge(t.Context(), server.Client(), server.URL, in, &out, nil); err != nil {
 		t.Fatal(err)
 	}
 	if out.String() != hello+"\n"+result+"\n" {
@@ -53,10 +53,19 @@ func TestBridgeHTTPFailure(t *testing.T) {
 	defer server.Close()
 	var out bytes.Buffer
 	in := strings.NewReader(`{"jsonrpc":"2.0","id":"abc","method":"tools/list"}`)
-	if err := bridge(t.Context(), server.Client(), server.URL, in, &out); err != nil {
+	if err := bridge(t.Context(), server.Client(), server.URL, in, &out, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), `"id":"abc"`) || !strings.Contains(out.String(), "502") || strings.Contains(out.String(), "private") {
 		t.Fatalf("unexpected error: %s", &out)
+	}
+}
+
+func TestPendingDiscovery(t *testing.T) {
+	call := rpcRequest{Method: "server/discover", ID: []byte("0")}
+	body, err := call.pendingResponse()
+	if err != nil || !bytes.Contains(body, []byte(`"resultType":"complete"`)) ||
+		!bytes.Contains(body, []byte(`"io.modelcontextprotocol/serverInfo"`)) {
+		t.Fatalf("invalid discovery response: %s (%v)", body, err)
 	}
 }

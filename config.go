@@ -40,10 +40,15 @@ func parseURL(raw string) (*url.URL, error) {
 
 func newProxy(o options) (*proxy, error) {
 	u, err := parseURL(o.resource)
-	if err != nil || u.Path == "" || strings.HasSuffix(u.Path, "/") {
-		return nil, errors.New("--url requires the exact HTTPS MCP URL including its path, without a trailing slash, query or fragment")
+	if err != nil {
+		return nil, err
 	}
 	origin := "https://" + u.Host
+	if u.Path == "" || u.Path == "/" {
+		o.resource = origin + "/koko/mcp"
+	} else if strings.HasSuffix(u.Path, "/") {
+		return nil, errors.New("the MCP endpoint must not end with a slash")
+	}
 	if o.issuer == "" {
 		o.issuer = origin
 	}

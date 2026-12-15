@@ -46,6 +46,14 @@ func request(ctx context.Context, client *http.Client, endpoint, contentType str
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		// Never print login HTML, credentials or the server's raw error body.
+		if res.StatusCode == http.StatusBadRequest && contentType == formType {
+			var failure struct {
+				Error string `json:"error"`
+			}
+			if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&failure) == nil && failure.Error == "invalid_grant" {
+				return errAuthorizationRequired
+			}
+		}
 		return fmt.Errorf("%s %s: HTTP %d", method, req.URL.Path, res.StatusCode)
 	}
 	if result == nil {

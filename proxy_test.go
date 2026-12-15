@@ -1,14 +1,16 @@
 package main
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -50,6 +52,11 @@ func TestTLSOptions(t *testing.T) {
 		err := run(t.Context(), append([]string{"check", "--url", srv.URL + "/koko/mcp"}, tc.args...))
 		if (err == nil) != tc.ok {
 			t.Errorf("options %v: %v", tc.args, err)
+		}
+	}
+	for _, args := range [][]string{{"check", "-k", srv.URL}, {"check", srv.URL + "/", "-k"}} {
+		if err := run(t.Context(), args); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -99,6 +106,10 @@ func TestPrivateJumpServer(t *testing.T) {
 			io.WriteString(w, `{"access_token":"short","token_type":"Bearer","refresh_token":"original","expires_in":1}`)
 			return
 		}
+		if r.FormValue("refresh_token") == "expired" {
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			return
+		}
 		if r.FormValue("grant_type") != "refresh_token" || r.FormValue("refresh_token") != "original" {
 			t.Error("bad refresh")
 		}
@@ -110,7 +121,7 @@ func TestPrivateJumpServer(t *testing.T) {
 			t.Error("missing bearer")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)
+		io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search_assets","inputSchema":{"type":"object"}}]}}`)
 	})
 	mux.HandleFunc("/revoke", func(w http.ResponseWriter, r *http.Request) {
 		if r.FormValue("token") != "rotated" {
@@ -122,8 +133,11 @@ func TestPrivateJumpServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	browser := make(chan error, 1)
-	err = p.login(ctx, func(link string) error {
+	client, stdio := net.Pipe()
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(7 * time.Second))
+	browser := make(chan url.Values, 1)
+	open := func(link string) error {
 		u, err := url.Parse(link)
 		if err != nil {
 			return err
@@ -132,35 +146,69 @@ func TestPrivateJumpServer(t *testing.T) {
 		if q.Get("resource") != resource || q.Get("scope") != "agent:access" || q.Get("code_challenge_method") != "S256" {
 			t.Error("bad authorization URL")
 		}
-		authorization <- q
-		go func() {
-			req, err := http.NewRequestWithContext(ctx, "GET", q.Get("redirect_uri")+"?code=approved&state="+q.Get("state"), nil)
-			if err == nil {
-				var res *http.Response
-				res, err = http.DefaultClient.Do(req)
-				if err == nil {
-					res.Body.Close()
-				}
-			}
-			browser <- err
-		}()
+		browser <- q
 		return nil
-	})
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.serve(ctx, stdio, stdio, open) }()
+	reader := bufio.NewReader(client)
+	expect := func(request, want string) {
+		t.Helper()
+		if request != "" {
+			if _, err := fmt.Fprintln(client, request); err != nil {
+				t.Fatal(err)
+			}
+		}
+		line, err := reader.ReadString('\n')
+		if err != nil || !strings.Contains(line, want) {
+			t.Fatalf("want %s, got %s (%v)", want, line, err)
+		}
+	}
+	const list = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	expect(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`, `"listChanged":true`)
+	expect(list, `"tools":[]`)
+	expect(`{"jsonrpc":"2.0","id":2,"method":"tools/call"}`, `"error"`)
+	var q url.Values
+	select {
+	case q = <-browser:
+	case err := <-done:
+		t.Fatalf("unexpected exit: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	authorization <- q
+	req, err := http.NewRequestWithContext(ctx, "GET", q.Get("redirect_uri")+"?code=approved&state="+q.Get("state"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := <-browser; err != nil {
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var out bytes.Buffer
-	input := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
-	if err := bridge(ctx, p.client(), resource, input, &out); err != nil || !strings.Contains(out.String(), `"tools":[]`) || refreshed.Load() != 1 {
-		t.Fatalf("bridge: %v %s", err, out.String())
+	res.Body.Close()
+	expect("", "notifications/tools/list_changed")
+	expect(list, "search_assets")
+	prompt := errors.New("browser opened")
+	reconnect := func() error {
+		return p.login(ctx, func(string) error { return prompt }, false)
+	}
+	if err := reconnect(); err != nil || refreshed.Load() != 1 {
+		t.Fatalf("second client: %v, refreshes: %d", err, refreshed.Load())
+	}
+	client.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 	if err := p.logout(ctx, false); err != nil || revoked.Load() != 1 {
 		t.Fatalf("logout: %v", err)
 	}
 	if _, err := p.accessToken(ctx); err == nil {
 		t.Error("token available after logout")
+	}
+	if err := p.save(session{ClientID: "local", Refresh: "expired"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconnect(); !errors.Is(err, prompt) {
+		t.Fatalf("expected browser after expired grant, got %v", err)
 	}
 }

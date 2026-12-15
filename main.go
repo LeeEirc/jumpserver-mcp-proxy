@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -24,13 +25,13 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	action := "serve"
-	if len(args) > 0 && len(args[0]) > 0 && args[0][0] != '-' {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") && !strings.Contains(args[0], "://") {
 		action, args = args[0], args[1:]
 	}
 	var o options
 	var forget bool
 	fs := flag.NewFlagSet(service, flag.ContinueOnError)
-	fs.StringVar(&o.resource, "url", "", "Exact JumpServer HTTPS MCP URL")
+	fs.StringVar(&o.resource, "url", "", "JumpServer HTTPS site or full MCP URL (default path /koko/mcp)")
 	fs.StringVar(&o.issuer, "issuer", "", "HTTPS site origin if different from the MCP origin")
 	fs.StringVar(&o.caFile, "ca-cert", "", "Additional trusted CA file (PEM)")
 	fs.StringVar(&o.pin, "pin-sha256", "", "Trust only this MCP leaf certificate SHA-256 fingerprint (hex)")
@@ -41,13 +42,17 @@ func run(ctx context.Context, args []string) error {
 	fs.BoolVar(&forget, "forget-client", false, "Also remove the local client registration on logout")
 	fs.DurationVar(&o.timeout, "timeout", 2*time.Minute, "Timeout per MCP request")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: jms-mcp-proxy [login|serve|check|logout] --url URL [options]")
-		fmt.Fprintln(os.Stderr, "Run login once, then configure the same options for stdio (serve is the default).")
+		fmt.Fprintln(os.Stderr, "Usage: jms-mcp-proxy [serve|check|login|logout] [options] URL")
+		fmt.Fprintln(os.Stderr, "Serve is the default. The first connection opens your browser for authorization.")
 		fs.PrintDefaults()
 	}
 	if action == "version" || len(args) == 1 && args[0] == "--version" {
 		fmt.Fprintln(os.Stderr, service, version)
 		return nil
+	}
+	// Allow appending TLS options to an existing one-line URL in a GUI.
+	if len(args) > 0 && strings.HasPrefix(args[0], "https://") {
+		args = append([]string{"--url"}, args...)
 	}
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -55,12 +60,17 @@ func run(ctx context.Context, args []string) error {
 		}
 		return err
 	}
-	if fs.NArg() != 0 || action == "help" || o.resource == "" {
+	if fs.NArg() == 1 && o.resource == "" {
+		o.resource = fs.Arg(0)
+	} else if fs.NArg() != 0 {
+		return fmt.Errorf("specify one JumpServer URL")
+	}
+	if action == "help" || o.resource == "" {
 		fs.Usage()
 		if action == "help" {
 			return nil
 		}
-		return fmt.Errorf("expected --url and named options only")
+		return fmt.Errorf("a JumpServer URL is required")
 	}
 	if forget && action != "logout" {
 		return fmt.Errorf("--forget-client is only available with logout")
@@ -72,6 +82,22 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	open := func(link string) error {
+		printLink := func() {
+			fmt.Fprintln(os.Stderr, "Open this private JumpServer authorization URL in your browser:", link)
+		}
+		if o.noBrowser {
+			printLink()
+		} else {
+			fmt.Fprintln(os.Stderr, "Complete JumpServer authorization in your browser.")
+			go func() {
+				if launchBrowser(link) != nil {
+					printLink()
+				}
+			}()
+		}
+		return nil
+	}
 	switch action {
 	case "check":
 		m, err := p.discover(ctx)
@@ -80,18 +106,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "Discovery OK. Issuer %s, dynamic registration %t\n", m.Issuer, m.Register != "")
 	case "login":
-		loginCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		defer cancel()
-		err := p.login(loginCtx, func(link string) error {
-			fmt.Fprintln(os.Stderr, "Complete JumpServer authorization in your browser. Keep this URL private:", link)
-			if !o.noBrowser {
-				if err := launchBrowser(link); err != nil {
-					fmt.Fprintln(os.Stderr, "Open the URL above manually.")
-				}
-			}
-			return nil
-		})
-		if err != nil {
+		if err := p.login(ctx, open, true); err != nil {
 			return err
 		}
 		fmt.Fprintln(os.Stderr, "JumpServer authorization saved in the system keyring.")
@@ -101,10 +116,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintln(os.Stderr, "Local JumpServer tokens removed.")
 	case "serve":
-		if _, err := p.accessToken(ctx); err != nil {
-			return err
-		}
-		return bridge(ctx, p.client(), p.resource, os.Stdin, os.Stdout)
+		return p.serve(ctx, os.Stdin, os.Stdout, open)
 	default:
 		return fmt.Errorf("unknown command %q", action)
 	}
@@ -121,9 +133,5 @@ func launchBrowser(link string) error {
 	default:
 		cmd = exec.Command("xdg-open", link)
 	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	return cmd.Run()
 }
