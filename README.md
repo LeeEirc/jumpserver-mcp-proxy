@@ -2,9 +2,21 @@
 
 `jms-mcp-proxy` 让 Codex、WorkBuddy 等本地 MCP 客户端通过 STDIO 访问自建 JumpServer。代理直接连接现有的 Koko 和 Core，支持私有 CA、固定证书指纹，以及显式跳过 HTTPS 证书校验。无需修改 JumpServer 或启动常驻网关。
 
+## 下载与安装
+
+从 [GitHub Releases](https://github.com/LeeEirc/jumpserver-mcp-proxy/releases/latest) 下载对应平台的压缩包及 `SHA256SUMS`。核对压缩包的 SHA-256 后解压，将可执行文件放到固定目录，运行 `jms-mcp-proxy --version` 确认版本。未配置 PATH 时请使用可执行文件的完整路径。
+
+| 平台 | Intel / AMD 64 位 | ARM 64 位 |
+| --- | --- | --- |
+| macOS | `darwin-amd64.tar.gz` | `darwin-arm64.tar.gz`（Apple 芯片） |
+| Linux | `linux-amd64.tar.gz` | `linux-arm64.tar.gz` |
+| Windows | `windows-amd64.zip` | `windows-arm64.zip` |
+
+也可使用 Go 1.26 或更高版本从源码构建。macOS 和 Linux 运行 `go build -o jms-mcp-proxy .`，Windows 运行 `go build -o jms-mcp-proxy.exe .`。
+
 ## 接入
 
-在运行客户端的电脑上使用 Go 1.26 或更高版本构建。macOS 和 Linux 运行 `go build -o jms-mcp-proxy .`，Windows 运行 `go build -o jms-mcp-proxy.exe .`。将二进制放在固定位置。以下命令中的 `<MCP地址>` 要替换成个人设置中复制的完整 HTTPS 地址，保留路径和端口，去掉占位符的尖括号。
+以下命令中的 `<MCP地址>` 要替换成个人设置中复制的完整 HTTPS 地址，保留路径和端口，去掉占位符的尖括号。
 
 1. 在 JumpServer 开启 MCP。首次登记需要启用客户端自动注册（DCR）。确保当前用户已解锁系统钥匙串。
 2. 用 `jms-mcp-proxy check --url <MCP地址>` 检查 MCP 和 OAuth 发现。此命令不登记客户端、不读取令牌、不调用资产工具。
@@ -49,3 +61,7 @@
 - 如果管理员已删除注册，运行 `logout` 并加上 `--forget-client` 清除本地客户端 ID，再执行 `login`。重新登记需要 DCR。
 - 发现接口返回 404 时，检查 `MCP_PUBLIC_URL`、`SITE_URL`，以及 Web 入口对 `/koko/mcp/.well-known/oauth-protected-resource` 和 `/.well-known/oauth-authorization-server` 的转发。代理不会跟随 HTTP 重定向。
 - 代理只转发 Koko 无状态 Streamable HTTP 的 JSON 请求和响应。每条 STDIO 消息只提交一次，不自动重放失败的操作。提交后连接中断时请先查询执行状态。独立文件字节流接口和通用 SSE 服务不在转发范围内。
+
+## 自动发布
+
+[GitHub Actions](https://github.com/LeeEirc/jumpserver-mcp-proxy/actions/workflows/ci.yml) 在 PR 和 `main` 推送时检查依赖、运行 `go vet` 和竞态测试。推送形如 `vX.Y.Z` 的版本标签后，测试通过才会构建六个平台的安装包并发布 Release。使用附注标签时，标签说明会用作发布说明。

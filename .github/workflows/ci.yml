@@ -1,0 +1,89 @@
+name: CI and Release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOMAXPROCS: '2'
+      GOMEMLIMIT: 768MiB
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+      - name: Verify dependencies and run tests
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race -count=1 -timeout=90s ./...
+      - name: Build release archives
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for os in linux darwin windows; do
+            bin=jms-mcp-proxy
+            if [[ "$os" == windows ]]; then bin+=.exe; fi
+            for arch in amd64 arm64; do
+              archive="dist/jms-mcp-proxy-${GITHUB_REF_NAME}-$os-$arch"
+              GOOS="$os" GOARCH="$arch" go build -trimpath \
+                -ldflags="-s -w -X main.version=$GITHUB_REF_NAME" -o "$bin" .
+              if [[ "$os" == linux && "$arch" == amd64 ]]; then
+                test "$(./jms-mcp-proxy --version 2>&1)" = "jms-mcp-proxy $GITHUB_REF_NAME"
+              fi
+              if [[ "$os" == windows ]]; then
+                zip -q "$archive.zip" "$bin" README.md
+              else
+                tar -czf "$archive.tar.gz" "$bin" README.md
+              fi
+            done
+          done
+          git tag --list "$GITHUB_REF_NAME" --format='%(contents)' > dist/NOTES.md
+          cd dist
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Verify checksums and publish the tagged release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "JumpServer MCP Proxy $GITHUB_REF_NAME" \
+            --notes-file NOTES.md *.tar.gz *.zip SHA256SUMS
