@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -75,7 +76,7 @@ func run(ctx context.Context, args []string) error {
 	if forget && action != "logout" {
 		return fmt.Errorf("--forget-client is only available with logout")
 	}
-	if o.insecure {
+	if o.insecure && action != "login-if-needed" {
 		fmt.Fprintln(os.Stderr, "WARNING: --insecure disables HTTPS certificate verification for JumpServer MCP and OAuth. An attacker could intercept tokens and operations.")
 	}
 	p, err := newProxy(o)
@@ -110,17 +111,58 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		fmt.Fprintln(os.Stderr, "JumpServer authorization saved in the system keyring.")
+	case "login-if-needed":
+		return p.login(ctx, open, false)
 	case "logout":
 		if err := p.logout(ctx, forget); err != nil {
 			return err
 		}
 		fmt.Fprintln(os.Stderr, "Local JumpServer tokens removed.")
 	case "serve":
-		return p.serve(ctx, os.Stdin, os.Stdout, open)
+		return bridge(ctx, p.client(), p.resource, os.Stdin, os.Stdout, func(ctx context.Context, detach bool) error {
+			if detach {
+				return p.loginInChild(ctx, args)
+			}
+			return p.login(ctx, open, false)
+		})
 	default:
 		return fmt.Errorf("unknown command %q", action)
 	}
 	return nil
+}
+
+// WorkBuddy and Codex can close a probe while the browser is open. Let the
+// login process own the callback and the normal five-minute deadline. It
+// rechecks the keyring under the same lock in case another client signed in.
+func (p *proxy) loginInChild(ctx context.Context, args []string) error {
+	// Keep cached probes local. Only the child attempts token rotation.
+	var cached bool
+	err := p.withSession(ctx, func(s *session) error {
+		cached = s.hasValidAccess()
+		return nil
+	})
+	if err != nil || cached {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(exe, append([]string{"login-if-needed"}, args...)...)
+	cmd.SysProcAttr = loginProcessAttrs()
+	// Relay login prompts without keeping the MCP client's stderr pipe open.
+	cmd.Stderr = io.MultiWriter(os.Stderr)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		return err
+	}
 }
 
 func launchBrowser(link string) error {

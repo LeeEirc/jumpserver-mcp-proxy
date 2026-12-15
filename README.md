@@ -21,7 +21,13 @@
 codex mcp add jumpserver-local -- jms-mcp-proxy https://jms.example.com
 ```
 
-首次接入需 JumpServer 开启客户端动态注册（DCR）。令牌保存在系统钥匙串中，Linux 需要已解锁的 Secret Service。若登录耗时较长，授权完成后工具列表仍为空，重新连接一次即可。
+## 首次授权
+
+首次接入需 JumpServer 开启客户端动态注册（DCR）。令牌保存在系统钥匙串中，Linux 需要已解锁的 Secret Service。
+
+请在运行代理的电脑上完成授权。若 WorkBuddy 提示重连或 Codex 暂时显示空工具列表，请先在原浏览器页面完成授权（限时 5 分钟），再重新连接。若 WorkBuddy 仍缓存旧的空列表，退出并重新打开 WorkBuddy。
+
+若浏览器显示 `127.0.0.1` 拒绝连接，关闭旧页面，在同一台电脑的终端运行 `jms-mcp-proxy login <站点地址>`，沿用客户端的站点和证书参数。待终端提示授权已保存后重新连接。
 
 ## 私有证书
 

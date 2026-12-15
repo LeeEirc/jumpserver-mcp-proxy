@@ -10,9 +10,12 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
+
+const codexClient = "codex-mcp-client"
 
 type clientInfo struct {
 	Name string `json:"name"`
@@ -34,21 +37,17 @@ type rpcRequest struct {
 	} `json:"params"`
 }
 
-func (p *proxy) serve(ctx context.Context, in io.Reader, out io.Writer, open func(string) error) error {
-	ctx, cancel := context.WithCancel(ctx)
-	var login sync.WaitGroup
-	defer login.Wait()
-	defer cancel()
-	ready := make(chan error, 1)
-	login.Go(func() { ready <- p.login(ctx, open, false) })
-
-	return bridge(ctx, p.client(), p.resource, in, out, ready)
+func (call *rpcRequest) workBuddyProbe() bool {
+	const prefix = "workbuddy-mcp-probe:"
+	return strings.HasPrefix(call.Params.ClientInfo.Name, prefix) || strings.HasPrefix(call.Params.Meta.ClientInfo.Name, prefix)
 }
 
 // Koko is stateless and returns one JSON response per call. Serialize requests
 // so that initialization and notifications cannot overtake each other.
-func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Reader, out io.Writer, ready <-chan error) error {
+func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Reader, out io.Writer, login func(context.Context, bool) error) error {
 	ctx, cancel := context.WithCancel(ctx)
+	var auth sync.WaitGroup
+	defer auth.Wait()
 	defer cancel()
 	if closer, ok := in.(io.Closer); ok {
 		context.AfterFunc(ctx, func() { _ = closer.Close() })
@@ -69,7 +68,8 @@ func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Rea
 		}
 	}()
 	var version string
-	var listed bool
+	var ready <-chan error
+	var probe, listed bool
 	var waiting []byte
 	var deadline <-chan time.Time
 	catalogWait := 500 * time.Millisecond
@@ -109,9 +109,19 @@ func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Rea
 		if json.Unmarshal(line, &call) != nil || call.JSONRPC != "2.0" || call.Method == "" {
 			return errors.New("invalid MCP request on stdin")
 		}
+		if login != nil {
+			// Codex uses the same client name for one-off probes and sessions.
+			probe = call.workBuddyProbe()
+			detach := probe || call.Params.ClientInfo.Name == codexClient || call.Params.Meta.ClientInfo.Name == codexClient
+			start := login
+			login = nil
+			result := make(chan error, 1)
+			ready = result
+			auth.Go(func() { result <- start(ctx, detach) })
+		}
 		// Codex can cache an empty initial catalog even after a change
 		// notification. Give discovery and listing separate, bounded waits.
-		// Keep reading stdin so disconnects cancel login and calls are rejected.
+		// Keep reading stdin so disconnects and tool calls are handled promptly.
 		if ready != nil && incoming && waiting == nil && call.ID != nil && !listed {
 			var wait time.Duration
 			switch call.Method {
@@ -119,7 +129,7 @@ func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Rea
 				wait, catalogWait = call.startupWait()
 			case "tools/list":
 				wait = catalogWait
-				if call.Params.Meta.ClientInfo.Name == "codex-mcp-client" {
+				if call.Params.Meta.ClientInfo.Name == codexClient || call.workBuddyProbe() {
 					_, wait = call.startupWait()
 				}
 			}
@@ -130,13 +140,18 @@ func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Rea
 		}
 		var body []byte
 		var err error
-		if ready != nil {
+		probeTimeout := ready != nil && probe && call.Method == "tools/list"
+		switch {
+		case probeTimeout:
+			// A successful empty list would be cached across reconnects.
+			err = errors.New("Finish JumpServer authorization in your browser, then reconnect WorkBuddy")
+		case ready != nil:
 			if call.ID == nil {
 				continue
 			}
 			listed = listed || call.Method == "tools/list"
 			body, err = call.pendingResponse()
-		} else {
+		default:
 			body, err = call.post(ctx, client, endpoint, version, line)
 		}
 		if ctx.Err() != nil {
@@ -166,20 +181,27 @@ func bridge(ctx context.Context, client *http.Client, endpoint string, in io.Rea
 		if _, err := out.Write(append(body, '\n')); err != nil {
 			return fmt.Errorf("write MCP response: %w", err)
 		}
+		if probeTimeout {
+			return nil
+		}
 	}
 }
 
 func (call *rpcRequest) startupWait() (handshake, catalog time.Duration) {
+	// WorkBuddy allows 30s per request, caches the first list and closes
+	// STDIO immediately. It cannot receive a later list_changed notification.
+	if call.workBuddyProbe() {
+		return 25 * time.Second, 25 * time.Second
+	}
 	// Codex 0.174 falls back from discovery at 10s and allows 30s for
 	// tools/list. Leave room for the authenticated request to reach Koko.
-	if call.Params.Meta.ClientInfo.Name == "codex-mcp-client" {
+	if call.Params.Meta.ClientInfo.Name == codexClient {
 		return 7 * time.Second, 24 * time.Second
 	}
-	if call.Params.ClientInfo.Name == "codex-mcp-client" {
+	if call.Params.ClientInfo.Name == codexClient {
 		return 6 * time.Second, 6 * time.Second
 	}
-	// Prefer the upstream handshake on a cached login. WorkBuddy reloads
-	// its catalog when it receives notifications/tools/list_changed.
+	// Prefer the upstream handshake on a cached login.
 	return 500 * time.Millisecond, 0
 }
 

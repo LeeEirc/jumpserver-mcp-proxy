@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestBridge(t *testing.T) {
@@ -67,5 +72,51 @@ func TestPendingDiscovery(t *testing.T) {
 	if err != nil || !bytes.Contains(body, []byte(`"resultType":"complete"`)) ||
 		!bytes.Contains(body, []byte(`"io.modelcontextprotocol/serverInfo"`)) {
 		t.Fatalf("invalid discovery response: %s (%v)", body, err)
+	}
+}
+
+func TestProbeLogin(t *testing.T) {
+	for _, tc := range []struct {
+		init, want         string
+		handshake, catalog int
+	}{
+		{`"method":"initialize","params":{"clientInfo":{"name":"workbuddy-mcp-probe:custom-mcp:jumpserver"}}`, `"error"`, 25, 25},
+		{`"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"codex-mcp-client"}}}`, `"tools":[]`, 7, 24},
+		{`"method":"initialize","params":{"clientInfo":{"name":"codex-mcp-client"}}`, `"tools":[]`, 6, 6},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			client, stdio := net.Pipe()
+			done := make(chan error, 1)
+			go func() {
+				done <- bridge(t.Context(), nil, "", stdio, stdio, func(ctx context.Context, detach bool) error {
+					if !detach {
+						t.Errorf("login tied to probe: %s", tc.init)
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				})
+			}()
+			defer func() {
+				client.Close()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+
+			reader := bufio.NewReader(client)
+			check := func(request, want string, seconds int) {
+				t.Helper()
+				start := time.Now()
+				if _, err := io.WriteString(client, request+"\n"); err != nil {
+					t.Fatal(err)
+				}
+				line, err := reader.ReadString('\n')
+				if err != nil || !strings.Contains(line, want) || time.Since(start) != time.Duration(seconds)*time.Second {
+					t.Fatalf("%s: got %q after %s (%v)", request, line, time.Since(start), err)
+				}
+			}
+			check(`{"jsonrpc":"2.0","id":0,`+tc.init+`}`, `"capabilities"`, tc.handshake)
+			check(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, tc.want, tc.catalog)
+		})
 	}
 }

@@ -150,7 +150,11 @@ func TestPrivateJumpServer(t *testing.T) {
 		return nil
 	}
 	done := make(chan error, 1)
-	go func() { done <- p.serve(ctx, stdio, stdio, open) }()
+	go func() {
+		done <- bridge(ctx, p.client(), p.resource, stdio, stdio, func(ctx context.Context, _ bool) error {
+			return p.login(ctx, open, false)
+		})
+	}()
 	reader := bufio.NewReader(client)
 	expect := func(request, want string) {
 		t.Helper()

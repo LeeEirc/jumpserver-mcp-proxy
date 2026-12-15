@@ -133,8 +133,12 @@ func (p *proxy) logout(ctx context.Context, forget bool) error {
 	})
 }
 
+func (s *session) hasValidAccess() bool {
+	return s.Access != "" && time.Until(s.Expiry) > 10*time.Second
+}
+
 func (p *proxy) restore(ctx context.Context, s *session) error {
-	if s.Access != "" && time.Until(s.Expiry) > 10*time.Second {
+	if s.hasValidAccess() {
 		return nil
 	}
 	if s.Refresh == "" {
