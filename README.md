@@ -6,11 +6,15 @@
 
 ## Codex
 
-```sh
-codex mcp add jumpserver-local -- jms-mcp-proxy https://jms.example.com
+编辑 `~/.codex/config.toml`，添加以下配置。若已有 `[mcp_servers.jumpserver-local]`，直接更新该条目。
+
+```toml
+[mcp_servers.jumpserver-local]
+command = "jms-mcp-proxy"
+args = ["https://jms.example.com"]
 ```
 
-跳过证书验证（仅限测试环境）时，在命令末尾追加 `--insecure`。
+跳过证书验证（仅限测试环境）时，将 `args` 改为 `["https://jms.example.com", "--insecure"]`。
 
 ## WorkBuddy
 
@@ -35,7 +39,7 @@ codex mcp add jumpserver-local -- jms-mcp-proxy https://jms.example.com
 <details>
 <summary>高级证书配置（Codex 和 WorkBuddy）</summary>
 
-Codex 在命令末尾追加参数，WorkBuddy 将选项和值分别追加到 `args` 数组。私有 CA 和证书指纹均不能与 `--insecure` 同时使用。
+在 Codex 和 WorkBuddy 中，将选项和值分别追加到 `args` 数组。私有 CA 和证书指纹均不能与 `--insecure` 同时使用。
 
 - `--ca-cert /path/to/ca.pem` 指定私有 CA 的 PEM 文件。
 - `--pin-sha256 <指纹>` 固定服务器叶证书的 SHA-256 十六进制指纹。更换证书后需更新指纹。
