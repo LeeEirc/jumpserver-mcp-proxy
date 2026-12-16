@@ -6,12 +6,23 @@
 
 ## WorkBuddy
 
-新建本地 **STDIO** 服务，填写以下两项并启用。
+打开 [WorkBuddy 的 MCP 配置](https://www.codebuddy.ai/docs/zh/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/MCP-Guide)（`~/.workbuddy/mcp.json`），粘贴以下 JSON，将 `https://jms.example.com` 换成你的站点地址。若已有 `mcpServers`，只需在其中添加 `jumpserver` 条目。
 
-| 字段 | 填写内容 |
-| --- | --- |
-| 命令 | `jms-mcp-proxy`（Windows 用 `jms-mcp-proxy.exe`） |
-| 参数 | `https://jms.example.com` |
+```json
+{
+  "mcpServers": {
+    "jumpserver": {
+      "type": "stdio",
+      "command": "jms-mcp-proxy",
+      "args": ["https://jms.example.com"]
+    }
+  }
+}
+```
+
+Windows 下将 `command` 改为 `jms-mcp-proxy.exe` 或其绝对路径（如 `C:/Tools/jms-mcp-proxy.exe`）。保存后在 WorkBuddy 中启用 `jumpserver`。
+
+也可在界面中新建本地 **STDIO** 服务，命令填 `command` 的值，参数按 `args` 的顺序每行填一项。
 
 ## Codex
 
@@ -31,9 +42,9 @@ codex mcp add jumpserver-local -- jms-mcp-proxy https://jms.example.com
 
 ## 私有证书
 
-建议使用 `--ca-cert /path/to/ca.pem` 指定私有 CA。WorkBuddy 中每个参数单独一行。
+建议使用 `--ca-cert /path/to/ca.pem` 指定私有 CA。WorkBuddy 中将 `args` 改为 `["https://jms.example.com", "--ca-cert", "/path/to/ca.pem"]`，替换站点地址和证书路径。
 
-仅限受控测试环境，若要跳过代理的 HTTPS 证书验证，在 WorkBuddy 的地址下再加一行 `--insecure`（或 `-k`）。Codex 可直接使用以下命令。
+仅限受控测试环境，若要跳过代理的 HTTPS 证书验证，在 WorkBuddy 的 `args` 中将 `"--insecure"`（或 `"-k"`）作为站点地址后的第二项。Codex 可直接使用以下命令。
 
 ```sh
 codex mcp add jumpserver-local -- jms-mcp-proxy https://jms.example.com --insecure
